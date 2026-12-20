@@ -11,6 +11,9 @@ Usa Nearby Connections (Bluetooth + Wi-Fi Direct). Mantén el botón para hablar
 
 ## Uso
 - Todos los teléfonos escriben el **mismo canal** y pulsan Conectar.
-- Mantén pulsado el círculo verde para hablar. Suelta para escuchar.
+- Mantén pulsado el botón verde para hablar. Suelta para escuchar.
+- Chat de texto, mensajes rápidos de un toque y botón 📍 para compartir tu ubicación GPS.
+- Los mensajes se reenvían en cadena entre teléfonos (hasta 5 saltos), así llegan más lejos que el alcance directo. La voz no se reenvía.
+- Al actualizar, desinstala primero la versión anterior (cada compilación se firma con una llave distinta).
 - Requiere Google Play Services (casi todos los Android lo traen).
 - Alcance: unos 30 a 100 m en abierto, menos entre árboles densos.

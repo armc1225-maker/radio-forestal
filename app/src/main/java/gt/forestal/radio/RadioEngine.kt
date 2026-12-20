@@ -12,6 +12,7 @@ import android.media.ToneGenerator
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import android.os.Vibrator
 import com.google.android.gms.nearby.Nearby
 import com.google.android.gms.nearby.connection.AdvertisingOptions
 import com.google.android.gms.nearby.connection.ConnectionInfo
@@ -45,6 +46,9 @@ object RadioEngine {
     private const val SAMPLE_RATE = 16000
     private const val FRAME_SAMPLES = 640 // 40 ms a 16 kHz
     private const val TYPE_AUDIO: Byte = 1
+    private const val TYPE_MSG: Byte = 2
+    private const val SEP = '\u001F'
+    private const val MSG_TTL = 5 // saltos maximos de reenvio en cadena
 
     @Volatile var listener: Listener? = null
 
@@ -74,12 +78,101 @@ object RadioEngine {
     private var playThread: Thread? = null
     private var tone: ToneGenerator? = null
 
+    // ---- mensajes (texto, rapidos, ubicacion) con reenvio en cadena
+    private var appCtx: Context? = null
+    private var myNick = "Radio"
+    private val messages = ArrayList<ChatMsg>()
+    private val seen = object : LinkedHashMap<String, Boolean>(128, 0.75f, false) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean =
+            size > 500
+    }
+
     private val clearTalking = Runnable {
         talkingName = null
         notifyUi()
     }
 
     fun peerNames(): List<String> = peers.values.toList().sorted()
+
+    // ---------------------------------------------------------------- mensajes
+
+    fun messagesSnapshot(): List<ChatMsg> = synchronized(messages) { messages.toList() }
+
+    private fun markSeen(id: String): Boolean = synchronized(seen) {
+        if (seen.containsKey(id)) {
+            false
+        } else {
+            seen[id] = true
+            true
+        }
+    }
+
+    private fun addMessage(m: ChatMsg) {
+        synchronized(messages) {
+            messages.add(m)
+            if (messages.size > 200) messages.removeAt(0)
+        }
+        notifyUi()
+    }
+
+    private fun encodeMessage(id: String, sender: String, kind: String, ttl: Int, body: String): ByteArray {
+        val text = listOf(id, sender, kind, ttl.toString(), body).joinToString(SEP.toString())
+        val raw = text.toByteArray(Charsets.UTF_8)
+        val out = ByteArray(raw.size + 1)
+        out[0] = TYPE_MSG
+        System.arraycopy(raw, 0, out, 1, raw.size)
+        return out
+    }
+
+    /** kind: "T" texto, "Q" mensaje rapido, "L" ubicacion (body = "lat,lon,precision"). */
+    fun sendMessage(kind: String, body: String): Boolean {
+        if (!running) return false
+        val clean = body.replace(SEP, ' ').trim()
+        if (clean.isEmpty()) return false
+        if (peers.isEmpty()) {
+            setStatus("Nadie conectado todavía. El mensaje no se envió.")
+            return false
+        }
+        val id = java.lang.Long.toHexString(Random.nextLong())
+        markSeen(id)
+        addMessage(ChatMsg(id, myNick, kind, clean, System.currentTimeMillis(), true))
+        client.sendPayload(peers.keys.toList(), Payload.fromBytes(encodeMessage(id, myNick, kind, MSG_TTL, clean)))
+        return true
+    }
+
+    private fun handleMessage(fromId: String, b: ByteArray) {
+        val parts = String(b, 1, b.size - 1, Charsets.UTF_8).split(SEP, limit = 5)
+        if (parts.size < 5) return
+        val mid = parts[0]
+        val sender = parts[1]
+        val kind = parts[2]
+        val ttl = parts[3].toIntOrNull() ?: 0
+        val body = parts[4]
+        if (!markSeen(mid)) return // ya lo vimos (llego por otro camino)
+
+        addMessage(ChatMsg(mid, sender, kind, body, System.currentTimeMillis(), false))
+        alertIncoming()
+
+        // reenvio en cadena: a todos menos a quien nos lo mando
+        if (ttl > 0) {
+            val others = peers.keys.filter { it != fromId }
+            if (others.isNotEmpty()) {
+                client.sendPayload(others, Payload.fromBytes(encodeMessage(mid, sender, kind, ttl - 1, body)))
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun alertIncoming() {
+        try {
+            tone?.startTone(ToneGenerator.TONE_PROP_ACK, 150)
+        } catch (e: Exception) {
+        }
+        try {
+            (appCtx?.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator)?.vibrate(200)
+        } catch (e: Exception) {
+        }
+    }
 
     // ---------------------------------------------------------------- inicio / fin
 
@@ -91,6 +184,10 @@ object RadioEngine {
         val cleanNick = nick.trim().replace("#", "").ifEmpty { "Radio" }
         myName = cleanNick + "#" + (1000 + Random.nextInt(9000))
         running = true
+        appCtx = ctx.applicationContext
+        myNick = cleanNick
+        synchronized(messages) { messages.clear() }
+        synchronized(seen) { seen.clear() }
         known.clear(); handshake.clear(); peers.clear()
 
         try {
@@ -214,6 +311,10 @@ object RadioEngine {
         override fun onPayloadReceived(id: String, payload: Payload) {
             if (payload.type != Payload.Type.BYTES) return
             val b = payload.asBytes() ?: return
+            if (b.size >= 2 && b[0] == TYPE_MSG) {
+                handleMessage(id, b)
+                return
+            }
             if (b.size < 2 || b[0] != TYPE_AUDIO || transmitting) return
 
             val pcm = ShortArray(b.size - 1) { i -> mulawDecode(b[i + 1]).toShort() }
