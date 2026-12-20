@@ -66,6 +66,7 @@ object RadioEngine {
     private const val SEP = '\u001F'
     private const val MSG_TTL = 5 // saltos maximos de reenvio en cadena
     private const val TYPE_POS: Byte = 3
+    private const val RADAR_ENABLED = false
     private const val TYPE_HIST: Byte = 4 // historial para quien se une tarde
     private const val HIST_MAX = 30
     private const val HIST_SEND_AGE_MS = 24L * 3600 * 1000
@@ -209,6 +210,7 @@ object RadioEngine {
     }
 
     private fun maybeSendBeacon(force: Boolean) {
+        if (!RADAR_ENABLED) return // el radar está apagado: no se mandan posiciones
         val loc = myLocation ?: return
         if (!running || peers.isEmpty()) return
         val now = System.currentTimeMillis()
@@ -636,7 +638,7 @@ object RadioEngine {
                 return
             }
             if (b.size >= 2 && b[0] == TYPE_POS) {
-                handlePosition(id, b)
+                if (RADAR_ENABLED) handlePosition(id, b)
                 return
             }
             if (b.size < 2 || b[0] != TYPE_AUDIO || transmitting) return

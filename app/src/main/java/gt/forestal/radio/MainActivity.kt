@@ -164,7 +164,7 @@ class MainActivity : Activity(), RadioEngine.Listener {
         setupPanel.addView(connectBtn, lp(match, wrap).apply { topMargin = dp(8) })
         setupPanel.addView(TextView(this).apply {
             text = "Activa Bluetooth, Wi-Fi y la ubicación del teléfono (no necesitan internet). " +
-                "Todos deben usar el mismo canal. Tu posición se comparte con el grupo para el radar."
+                "Todos deben usar el mismo canal. Tu ubicación solo se envía cuando tocas el botón 📍."
             textSize = 12f
             setTextColor(Color.parseColor("#81C784"))
             setPadding(0, dp(16), 0, 0)
@@ -208,6 +208,8 @@ class MainActivity : Activity(), RadioEngine.Listener {
         }
         tabs.addView(tabChat, lp(0, wrap, 1f).apply { rightMargin = dp(4) })
         tabs.addView(tabRadar, lp(0, wrap, 1f).apply { leftMargin = dp(4) })
+        // el radar está apagado: sin pestañas, solo el chat
+        tabs.visibility = View.GONE
         livePanel.addView(tabs, lp(match, wrap).apply { topMargin = dp(8) })
 
         // ---- area de chat
@@ -649,12 +651,6 @@ class MainActivity : Activity(), RadioEngine.Listener {
         RadioEngine.listener = this
         onUpdate()
         handler.postDelayed(tick, 2000)
-        val sm = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
-        sensorManager = sm
-        val rot = sm?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
-        if (sm != null && rot != null) {
-            sm.registerListener(sensorListener, rot, SensorManager.SENSOR_DELAY_UI)
-        }
     }
 
     override fun onStop() {
@@ -686,8 +682,6 @@ class MainActivity : Activity(), RadioEngine.Listener {
             if (shown.isNotEmpty()) chatList.setSelection(shown.size - 1)
         }
 
-        // radar
-        refreshRadarData()
 
         // boton de hablar
         val talking = RadioEngine.talkingName
