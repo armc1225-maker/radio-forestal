@@ -74,6 +74,15 @@ class MainActivity : Activity(), RadioEngine.Listener {
     private var sensorManager: SensorManager? = null
 
     private val timeFmt = SimpleDateFormat("HH:mm", Locale.getDefault())
+    private val dateTimeFmt = SimpleDateFormat("dd/MM HH:mm", Locale.getDefault())
+
+    private fun whenText(t: Long): String {
+        val a = java.util.Calendar.getInstance()
+        val b = java.util.Calendar.getInstance().apply { timeInMillis = t }
+        val sameDay = a.get(java.util.Calendar.YEAR) == b.get(java.util.Calendar.YEAR) &&
+            a.get(java.util.Calendar.DAY_OF_YEAR) == b.get(java.util.Calendar.DAY_OF_YEAR)
+        return if (sameDay) timeFmt.format(Date(t)) else dateTimeFmt.format(Date(t))
+    }
     private val handler = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("radio", Context.MODE_PRIVATE) }
 
@@ -338,7 +347,7 @@ class MainActivity : Activity(), RadioEngine.Listener {
     // ------------------------------------------------------------ lista de mensajes
 
     private fun describe(m: ChatMsg): String {
-        val head = (if (m.mine) "Tú" else m.sender) + " · " + timeFmt.format(Date(m.time))
+        val head = (if (m.mine) "Tú" else m.sender) + " · " + whenText(m.time)
         val text = if (m.kind == "L") {
             val p = m.body.split(",")
             if (p.size >= 2) {

@@ -19,6 +19,9 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.os.Vibrator
+import android.util.Base64
+import java.io.File
+import java.util.concurrent.Executors
 import com.google.android.gms.nearby.Nearby
 import com.google.android.gms.nearby.connection.AdvertisingOptions
 import com.google.android.gms.nearby.connection.ConnectionInfo
@@ -56,6 +59,10 @@ object RadioEngine {
     private const val SEP = '\u001F'
     private const val MSG_TTL = 5 // saltos maximos de reenvio en cadena
     private const val TYPE_POS: Byte = 3
+    private const val TYPE_HIST: Byte = 4 // historial para quien se une tarde
+    private const val HIST_MAX = 30
+    private const val HIST_SEND_AGE_MS = 24L * 3600 * 1000
+    private const val HIST_KEEP_AGE_MS = 72L * 3600 * 1000
     private const val POS_TTL = 3
 
     @Volatile var listener: Listener? = null
@@ -268,16 +275,79 @@ object RadioEngine {
     private fun addMessage(m: ChatMsg) {
         synchronized(messages) {
             messages.add(m)
-            if (messages.size > 200) messages.removeAt(0)
+            messages.sortBy { it.time } // el historial puede traer mensajes mas viejos
+            while (messages.size > 200) messages.removeAt(0)
         }
+        saveHistory()
         notifyUi()
     }
 
-    private fun encodeMessage(id: String, sender: String, kind: String, ttl: Int, body: String): ByteArray {
-        val text = listOf(id, sender, kind, ttl.toString(), body).joinToString(SEP.toString())
+    // ---- historial guardado en el telefono (sobrevive al cierre de la app)
+    private val io = Executors.newSingleThreadExecutor()
+
+    private fun historyFile(ctx: Context, ch: String) = File(ctx.filesDir, "hist_$ch.txt")
+
+    private fun saveHistory() {
+        val ctx = appCtx ?: return
+        val ch = channel
+        val snap = messagesSnapshot()
+        io.execute {
+            try {
+                val text = snap.joinToString("\n") { m ->
+                    val line = listOf(m.id, m.sender, m.kind, m.time.toString(), if (m.mine) "1" else "0", m.body)
+                        .joinToString(SEP.toString())
+                    Base64.encodeToString(line.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+                }
+                historyFile(ctx, ch).writeText(text)
+            } catch (e: Exception) {
+                // sin espacio o sin permiso: no es grave
+            }
+        }
+    }
+
+    private fun loadHistory(ctx: Context, ch: String) {
+        try {
+            val f = historyFile(ctx, ch)
+            if (!f.exists()) return
+            val minTime = System.currentTimeMillis() - HIST_KEEP_AGE_MS
+            val loaded = ArrayList<ChatMsg>()
+            for (ln in f.readLines()) {
+                if (ln.isBlank()) continue
+                try {
+                    val line = String(Base64.decode(ln, Base64.NO_WRAP), Charsets.UTF_8)
+                    val p = line.split(SEP, limit = 6)
+                    if (p.size < 6) continue
+                    val t = p[3].toLongOrNull() ?: continue
+                    if (t < minTime) continue
+                    loaded.add(ChatMsg(p[0], p[1], p[2], p[5], t, p[4] == "1"))
+                } catch (e: Exception) {
+                    // linea danada: se salta
+                }
+            }
+            synchronized(messages) {
+                messages.clear()
+                messages.addAll(loaded.sortedBy { it.time })
+            }
+            for (m in loaded) markSeen(m.id)
+        } catch (e: Exception) {
+        }
+    }
+
+    /** Al conectarse un companero nuevo, le mando lo ultimo que se hablo en el canal. */
+    private fun sendHistory(id: String) {
+        if (!running || !peers.containsKey(id)) return
+        val now = System.currentTimeMillis()
+        val recent = messagesSnapshot().filter { now - it.time < HIST_SEND_AGE_MS }.takeLast(HIST_MAX)
+        for (m in recent) {
+            client.sendPayload(id, Payload.fromBytes(encodeMessage(TYPE_HIST, m.id, m.sender, m.kind, 0, m.time, m.body)))
+        }
+    }
+
+    private fun encodeMessage(type: Byte, id: String, sender: String, kind: String, ttl: Int, ts: Long, body: String): ByteArray {
+        val text = listOf(id, sender, kind, ttl.toString(), ts.toString(), body).joinToString(SEP.toString())
         val raw = text.toByteArray(Charsets.UTF_8)
         val out = ByteArray(raw.size + 1)
-        out[0] = TYPE_MSG
+        out[0] = type
         System.arraycopy(raw, 0, out, 1, raw.size)
         return out
     }
@@ -293,21 +363,29 @@ object RadioEngine {
         }
         val id = java.lang.Long.toHexString(Random.nextLong())
         markSeen(id)
-        addMessage(ChatMsg(id, myNick, kind, clean, System.currentTimeMillis(), true))
-        client.sendPayload(peers.keys.toList(), Payload.fromBytes(encodeMessage(id, myNick, kind, MSG_TTL, clean)))
+        val now = System.currentTimeMillis()
+        addMessage(ChatMsg(id, myNick, kind, clean, now, true))
+        client.sendPayload(peers.keys.toList(), Payload.fromBytes(encodeMessage(TYPE_MSG, id, myNick, kind, MSG_TTL, now, clean)))
         return true
     }
 
-    private fun handleMessage(fromId: String, b: ByteArray) {
-        val parts = String(b, 1, b.size - 1, Charsets.UTF_8).split(SEP, limit = 5)
-        if (parts.size < 5) return
+    private fun handleMessage(fromId: String, b: ByteArray, history: Boolean = false) {
+        val parts = String(b, 1, b.size - 1, Charsets.UTF_8).split(SEP, limit = 6)
+        if (parts.size < 6) return
         val mid = parts[0]
         val sender = parts[1]
         val kind = parts[2]
         val ttl = parts[3].toIntOrNull() ?: 0
-        val body = parts[4]
+        val ts = parts[4].toLongOrNull() ?: System.currentTimeMillis()
+        val body = parts[5]
         if (!markSeen(mid)) return // ya lo vimos (llego por otro camino)
 
+        if (history) {
+            // mensaje viejo que me pasa un companero: con su hora original, sin sonido ni reenvio
+            val now = System.currentTimeMillis()
+            addMessage(ChatMsg(mid, sender, kind, body, if (ts > now) now else ts, false))
+            return
+        }
         addMessage(ChatMsg(mid, sender, kind, body, System.currentTimeMillis(), false))
         alertIncoming()
 
@@ -315,7 +393,7 @@ object RadioEngine {
         if (ttl > 0) {
             val others = peers.keys.filter { it != fromId }
             if (others.isNotEmpty()) {
-                client.sendPayload(others, Payload.fromBytes(encodeMessage(mid, sender, kind, ttl - 1, body)))
+                client.sendPayload(others, Payload.fromBytes(encodeMessage(TYPE_MSG, mid, sender, kind, ttl - 1, ts, body)))
             }
         }
     }
@@ -346,6 +424,7 @@ object RadioEngine {
         myNick = cleanNick
         synchronized(messages) { messages.clear() }
         synchronized(seen) { seen.clear() }
+        loadHistory(ctx.applicationContext, channel)
         synchronized(seenPos) { seenPos.clear() }
         positions.clear()
         startLocation(ctx.applicationContext)
@@ -456,6 +535,7 @@ object RadioEngine {
                 peers[id] = nickOf(handshake[id] ?: known[id] ?: "?")
                 updateStatus()
                 maybeSendBeacon(true) // que el nuevo compañero vea mi posición enseguida
+                main.postDelayed({ sendHistory(id) }, 800) // y que se ponga al día con lo hablado
             } else {
                 handshake.remove(id)
                 scheduleRetry(id)
@@ -478,6 +558,10 @@ object RadioEngine {
             val b = payload.asBytes() ?: return
             if (b.size >= 2 && b[0] == TYPE_MSG) {
                 handleMessage(id, b)
+                return
+            }
+            if (b.size >= 2 && b[0] == TYPE_HIST) {
+                handleMessage(id, b, true)
                 return
             }
             if (b.size >= 2 && b[0] == TYPE_POS) {
