@@ -13,6 +13,7 @@ Usa Nearby Connections (Bluetooth + Wi-Fi Direct). Mantén el botón para hablar
 - Todos los teléfonos escriben el **mismo canal** y pulsan Conectar.
 - Mantén pulsado el botón verde para hablar. Suelta para escuchar.
 - Chat de texto, mensajes rápidos de un toque y botón 📍 para compartir tu ubicación GPS.
+- Pestaña **Radar**: tú en el centro y tus compañeros como puntos, con distancia y dirección. Usa el GPS de cada teléfono (se comparte solo cada pocos segundos, también en cadena), funciona sin internet y no lleva mapa de fondo. Con la brújula, "arriba" es hacia donde miras; toca el radar para fijar el norte arriba.
 - Los mensajes se reenvían en cadena entre teléfonos (hasta 5 saltos), así llegan más lejos que el alcance directo. La voz no se reenvía.
 - Al actualizar, desinstala primero la versión anterior (cada compilación se firma con una llave distinta).
 - Requiere Google Play Services (casi todos los Android lo traen).

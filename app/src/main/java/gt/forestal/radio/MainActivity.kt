@@ -9,6 +9,11 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.GeomagneticField
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
@@ -29,12 +34,14 @@ import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ListView
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 
 class MainActivity : Activity(), RadioEngine.Listener {
 
@@ -46,11 +53,26 @@ class MainActivity : Activity(), RadioEngine.Listener {
     private lateinit var livePanel: LinearLayout
     private lateinit var statusText: TextView
     private lateinit var peersText: TextView
+    private lateinit var tabChat: TextView
+    private lateinit var tabRadar: TextView
+    private lateinit var chatArea: LinearLayout
+    private lateinit var radarArea: LinearLayout
     private lateinit var chatList: ListView
     private lateinit var messageEdit: EditText
+    private lateinit var radarView: RadarView
+    private lateinit var radarList: TextView
     private lateinit var ptt: TextView
 
     private var shown: List<ChatMsg> = emptyList()
+    private var radarTab = false
+
+    // brújula
+    private var heading = 0f
+    private var hasHeading = false
+    private var headingUp = true
+    private var radarDots: List<RadarView.Dot> = emptyList()
+    private var sensorManager: SensorManager? = null
+
     private val timeFmt = SimpleDateFormat("HH:mm", Locale.getDefault())
     private val handler = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("radio", Context.MODE_PRIVATE) }
@@ -79,8 +101,13 @@ class MainActivity : Activity(), RadioEngine.Listener {
         setColor(color)
     }
 
+    private fun lp(w: Int, h: Int, weight: Float = 0f) = LinearLayout.LayoutParams(w, h, weight)
+
     @SuppressLint("ClickableViewAccessibility")
     private fun buildUi() {
+        val match = ViewGroup.LayoutParams.MATCH_PARENT
+        val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
+
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#0F2A1D"))
@@ -97,7 +124,7 @@ class MainActivity : Activity(), RadioEngine.Listener {
             textSize = 22f
             setTextColor(Color.WHITE)
             typeface = Typeface.DEFAULT_BOLD
-        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }, lp(0, wrap, 1f))
         disconnectBtn = Button(this).apply {
             text = "Desconectar"
             textSize = 12f
@@ -122,12 +149,10 @@ class MainActivity : Activity(), RadioEngine.Listener {
             text = "Conectar"
             setOnClickListener { onConnectClicked() }
         }
-        setupPanel.addView(connectBtn, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(8) })
+        setupPanel.addView(connectBtn, lp(match, wrap).apply { topMargin = dp(8) })
         setupPanel.addView(TextView(this).apply {
             text = "Activa Bluetooth, Wi-Fi y la ubicación del teléfono (no necesitan internet). " +
-                "Todos deben usar el mismo canal."
+                "Todos deben usar el mismo canal. Tu posición se comparte con el grupo para el radar."
             textSize = 12f
             setTextColor(Color.parseColor("#81C784"))
             setPadding(0, dp(16), 0, 0)
@@ -149,6 +174,32 @@ class MainActivity : Activity(), RadioEngine.Listener {
         // panel en vivo
         livePanel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
+        // pestañas
+        val tabs = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        tabChat = TextView(this).apply {
+            text = "Chat"
+            gravity = Gravity.CENTER
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            setPadding(0, dp(8), 0, dp(8))
+            setOnClickListener { showTab(false) }
+        }
+        tabRadar = TextView(this).apply {
+            text = "Radar"
+            gravity = Gravity.CENTER
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            setPadding(0, dp(8), 0, dp(8))
+            setOnClickListener { showTab(true) }
+        }
+        tabs.addView(tabChat, lp(0, wrap, 1f).apply { rightMargin = dp(4) })
+        tabs.addView(tabRadar, lp(0, wrap, 1f).apply { leftMargin = dp(4) })
+        livePanel.addView(tabs, lp(match, wrap).apply { topMargin = dp(8) })
+
+        // ---- area de chat
+        chatArea = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         chatList = ListView(this).apply {
             divider = null
             dividerHeight = dp(6)
@@ -158,11 +209,8 @@ class MainActivity : Activity(), RadioEngine.Listener {
                 if (m != null && m.kind == "L") openMap(m)
             }
         }
-        livePanel.addView(chatList, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
-        ).apply { topMargin = dp(6) })
+        chatArea.addView(chatList, lp(match, 0, 1f).apply { topMargin = dp(6) })
 
-        // mensajes rapidos
         val chips = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         for (q in quickMessages) {
             chips.addView(TextView(this).apply {
@@ -172,18 +220,13 @@ class MainActivity : Activity(), RadioEngine.Listener {
                 background = roundBg(Color.parseColor("#2E5E43"), 16)
                 setPadding(dp(12), dp(8), dp(12), dp(8))
                 setOnClickListener { RadioEngine.sendMessage("Q", q) }
-            }, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { rightMargin = dp(6) })
+            }, lp(wrap, wrap).apply { rightMargin = dp(6) })
         }
-        livePanel.addView(HorizontalScrollView(this).apply {
+        chatArea.addView(HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             addView(chips)
-        }, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(6) })
+        }, lp(match, wrap).apply { topMargin = dp(6) })
 
-        // escribir mensaje
         val composer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -205,7 +248,7 @@ class MainActivity : Activity(), RadioEngine.Listener {
                 }
             }
         }
-        composer.addView(messageEdit, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        composer.addView(messageEdit, lp(0, wrap, 1f))
         composer.addView(Button(this).apply {
             text = "Enviar"
             textSize = 12f
@@ -215,11 +258,38 @@ class MainActivity : Activity(), RadioEngine.Listener {
             text = "📍"
             setOnClickListener { shareLocation() }
         })
-        livePanel.addView(composer, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(6) })
+        chatArea.addView(composer, lp(match, wrap).apply { topMargin = dp(6) })
+        livePanel.addView(chatArea, lp(match, 0, 1f))
 
-        // boton de hablar
+        // ---- area de radar
+        radarArea = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        radarView = RadarView(this).apply {
+            setOnClickListener {
+                headingUp = !headingUp
+                Toast.makeText(
+                    this@MainActivity,
+                    if (headingUp) "Radar: arriba es hacia donde miras" else "Radar: el norte arriba",
+                    Toast.LENGTH_SHORT
+                ).show()
+                pushRadar()
+            }
+        }
+        radarArea.addView(radarView, lp(match, 0, 1f).apply { topMargin = dp(6) })
+        radarList = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Color.parseColor("#C8E6C9"))
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
+        radarArea.addView(ScrollView(this).apply { addView(radarList) }, lp(match, dp(92)))
+        radarArea.addView(TextView(this).apply {
+            text = "Toca el radar para cambiar entre norte arriba y hacia donde miras."
+            textSize = 11f
+            setTextColor(Color.parseColor("#81C784"))
+            gravity = Gravity.CENTER
+        })
+        livePanel.addView(radarArea, lp(match, 0, 1f))
+
+        // ---- boton de hablar (siempre visible)
         ptt = TextView(this).apply {
             gravity = Gravity.CENTER
             textSize = 17f
@@ -236,15 +306,20 @@ class MainActivity : Activity(), RadioEngine.Listener {
                 true
             }
         }
-        livePanel.addView(ptt, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(96)
-        ).apply { topMargin = dp(8) })
+        livePanel.addView(ptt, lp(match, dp(88)).apply { topMargin = dp(8) })
 
-        root.addView(livePanel, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
-        ))
-
+        root.addView(livePanel, lp(match, 0, 1f))
         setContentView(root)
+        showTab(false)
+    }
+
+    private fun showTab(radar: Boolean) {
+        radarTab = radar
+        chatArea.visibility = if (radar) View.GONE else View.VISIBLE
+        radarArea.visibility = if (radar) View.VISIBLE else View.GONE
+        tabChat.background = roundBg(Color.parseColor(if (radar) "#1B3D2B" else "#2E7D32"), 10)
+        tabRadar.background = roundBg(Color.parseColor(if (radar) "#2E7D32" else "#1B3D2B"), 10)
+        if (radar) pushRadar()
     }
 
     private fun styledEdit(hintText: String, value: String) = EditText(this).apply {
@@ -256,9 +331,8 @@ class MainActivity : Activity(), RadioEngine.Listener {
         inputType = InputType.TYPE_CLASS_TEXT
         setBackgroundColor(Color.parseColor("#1B3D2B"))
         setPadding(dp(14), dp(12), dp(14), dp(12))
-        layoutParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(8) }
+        layoutParams = lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            .apply { topMargin = dp(8) }
     }
 
     // ------------------------------------------------------------ lista de mensajes
@@ -321,13 +395,94 @@ class MainActivity : Activity(), RadioEngine.Listener {
         if (RadioEngine.sendMessage("T", text)) messageEdit.setText("")
     }
 
-    // ------------------------------------------------------------ ubicacion
+    // ------------------------------------------------------------ radar y brújula
+
+    private fun cardinal(b: Float): String {
+        val names = arrayOf("N", "NE", "E", "SE", "S", "SO", "O", "NO")
+        return names[((b + 22.5f) / 45f).toInt() % 8]
+    }
+
+    private fun fmtDist(m: Float): String =
+        if (m < 1000f) "${m.toInt()} m" else String.format(Locale.US, "%.1f km", m / 1000f)
+
+    private fun pushRadar() {
+        radarView.update(radarDots, if (hasHeading) heading else null, headingUp && hasHeading, RadioEngine.myLocation != null)
+    }
+
+    private fun refreshRadarData() {
+        val entries = RadioEngine.radarEntries()
+        radarDots = entries.map { RadarView.Dot(it.nick, it.distance, it.bearing, it.ageSec > 60) }
+        radarList.text = when {
+            !RadioEngine.running -> ""
+            RadioEngine.myLocation == null -> "Esperando tu GPS. Sal a cielo abierto y activa la ubicación del teléfono."
+            entries.isEmpty() -> "Nadie ha compartido su ubicación todavía. Se comparte sola cada pocos segundos."
+            else -> entries.joinToString("\n") {
+                "• ${it.nick}: ${fmtDist(it.distance)} al ${cardinal(it.bearing)}" +
+                    (if (it.ageSec > 60) " (sin señal hace ${it.ageSec / 60} min)" else " · hace ${it.ageSec} s") +
+                    (if (it.accuracy > 0) " · GPS ±${it.accuracy} m" else "")
+            }
+        }
+        pushRadar()
+    }
+
+    private val sensorListener = object : SensorEventListener {
+        override fun onSensorChanged(e: SensorEvent) {
+            try {
+                val values = if (e.values.size > 4) e.values.copyOf(4) else e.values
+                val r = FloatArray(9)
+                SensorManager.getRotationMatrixFromVector(r, values)
+                val o = FloatArray(3)
+                SensorManager.getOrientation(r, o)
+                var az = o[0]
+                if (abs(o[1]) > 0.8f) {
+                    // telefono casi vertical: usar hacia donde apunta la cámara trasera
+                    val r2 = FloatArray(9)
+                    SensorManager.remapCoordinateSystem(r, SensorManager.AXIS_X, SensorManager.AXIS_Z, r2)
+                    SensorManager.getOrientation(r2, o)
+                    az = o[0]
+                }
+                var deg = Math.toDegrees(az.toDouble()).toFloat()
+                val my = RadioEngine.myLocation
+                if (my != null) {
+                    // de norte magnético a norte verdadero
+                    deg += GeomagneticField(
+                        my.latitude.toFloat(), my.longitude.toFloat(), my.altitude.toFloat(), System.currentTimeMillis()
+                    ).declination
+                }
+                deg = (deg + 360f) % 360f
+                if (!hasHeading) {
+                    heading = deg
+                    hasHeading = true
+                } else {
+                    var diff = deg - heading
+                    if (diff > 180f) diff -= 360f
+                    if (diff < -180f) diff += 360f
+                    heading = (heading + 0.25f * diff + 360f) % 360f
+                }
+                if (radarTab) pushRadar()
+            } catch (ex: Exception) {
+                // sin brújula utilizable
+            }
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    }
+
+    // ------------------------------------------------------------ compartir ubicacion en el chat
 
     @SuppressLint("MissingPermission")
     private fun shareLocation() {
         if (!RadioEngine.running) return
-        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION), REQ_LOCATION)
+        if (!hasLocation()) {
+            requestPermissions(
+                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
+                REQ_LOCATION
+            )
+            return
+        }
+        val mine = RadioEngine.myLocation
+        if (mine != null && System.currentTimeMillis() - mine.time < 120_000) {
+            sendLocation(mine)
             return
         }
         val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
@@ -391,22 +546,36 @@ class MainActivity : Activity(), RadioEngine.Listener {
 
     // ------------------------------------------------------------ permisos y conexion
 
-    private fun requiredPermissions(): List<String> {
-        val l = mutableListOf(Manifest.permission.RECORD_AUDIO)
+    private fun granted(p: String) = checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
+
+    private fun hasLocation() =
+        granted(Manifest.permission.ACCESS_FINE_LOCATION) || granted(Manifest.permission.ACCESS_COARSE_LOCATION)
+
+    /** Permisos sin los cuales la radio no puede arrancar. */
+    private fun blockers(): List<String> {
+        val l = mutableListOf<String>()
+        if (!granted(Manifest.permission.RECORD_AUDIO)) l += Manifest.permission.RECORD_AUDIO
         if (Build.VERSION.SDK_INT >= 31) {
-            l += Manifest.permission.BLUETOOTH_ADVERTISE
-            l += Manifest.permission.BLUETOOTH_CONNECT
-            l += Manifest.permission.BLUETOOTH_SCAN
+            for (p in listOf(
+                Manifest.permission.BLUETOOTH_ADVERTISE,
+                Manifest.permission.BLUETOOTH_CONNECT,
+                Manifest.permission.BLUETOOTH_SCAN
+            )) if (!granted(p)) l += p
         }
-        if (Build.VERSION.SDK_INT <= 32) l += Manifest.permission.ACCESS_FINE_LOCATION
-        if (Build.VERSION.SDK_INT >= 33) l += Manifest.permission.NEARBY_WIFI_DEVICES
+        if (Build.VERSION.SDK_INT >= 33 && !granted(Manifest.permission.NEARBY_WIFI_DEVICES)) {
+            l += Manifest.permission.NEARBY_WIFI_DEVICES
+        }
+        if (!hasLocation()) l += Manifest.permission.ACCESS_FINE_LOCATION
         return l
     }
 
-    private fun missingPermissions(): List<String> {
-        val all = requiredPermissions().toMutableList()
-        if (Build.VERSION.SDK_INT >= 33) all += Manifest.permission.POST_NOTIFICATIONS
-        return all.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+    private fun toRequest(): List<String> {
+        val l = blockers().toMutableList()
+        if (!hasLocation()) l += Manifest.permission.ACCESS_COARSE_LOCATION
+        if (Build.VERSION.SDK_INT >= 33 && !granted(Manifest.permission.POST_NOTIFICATIONS)) {
+            l += Manifest.permission.POST_NOTIFICATIONS
+        }
+        return l
     }
 
     private fun onConnectClicked() {
@@ -414,9 +583,8 @@ class MainActivity : Activity(), RadioEngine.Listener {
             startService(Intent(this, RadioService::class.java).setAction(RadioService.ACTION_STOP))
             return
         }
-        val missing = missingPermissions()
-        if (missing.isNotEmpty()) {
-            requestPermissions(missing.toTypedArray(), REQ_RADIO)
+        if (blockers().isNotEmpty()) {
+            requestPermissions(toRequest().toTypedArray(), REQ_RADIO)
             return
         }
         startRadio()
@@ -435,36 +603,49 @@ class MainActivity : Activity(), RadioEngine.Listener {
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, perms, results)
         if (code == REQ_LOCATION) {
-            if (results.isNotEmpty() && results[0] == PackageManager.PERMISSION_GRANTED) {
+            if (hasLocation()) {
                 shareLocation()
             } else {
                 Toast.makeText(this, "Sin permiso de ubicación no se puede compartir el GPS", Toast.LENGTH_LONG).show()
             }
             return
         }
-        val stillMissing = requiredPermissions().filter {
-            checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
-        }
-        if (stillMissing.isEmpty()) {
+        if (blockers().isEmpty()) {
             startRadio()
         } else {
             Toast.makeText(
                 this,
-                "Faltan permisos (micrófono, Bluetooth, dispositivos cercanos). Concédelos en Ajustes.",
+                "Faltan permisos (micrófono, Bluetooth, ubicación, dispositivos cercanos). Concédelos en Ajustes.",
                 Toast.LENGTH_LONG
             ).show()
         }
     }
 
-    // ------------------------------------------------------------ interfaz
+    // ------------------------------------------------------------ ciclo de vida e interfaz
+
+    private val tick = object : Runnable {
+        override fun run() {
+            onUpdate()
+            handler.postDelayed(this, 2000)
+        }
+    }
 
     override fun onStart() {
         super.onStart()
         RadioEngine.listener = this
         onUpdate()
+        handler.postDelayed(tick, 2000)
+        val sm = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        sensorManager = sm
+        val rot = sm?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+        if (sm != null && rot != null) {
+            sm.registerListener(sensorListener, rot, SensorManager.SENSOR_DELAY_UI)
+        }
     }
 
     override fun onStop() {
+        handler.removeCallbacks(tick)
+        sensorManager?.unregisterListener(sensorListener)
         RadioEngine.listener = null
         super.onStop()
     }
@@ -490,6 +671,9 @@ class MainActivity : Activity(), RadioEngine.Listener {
             chatAdapter.notifyDataSetChanged()
             if (shown.isNotEmpty()) chatList.setSelection(shown.size - 1)
         }
+
+        // radar
+        refreshRadarData()
 
         // boton de hablar
         val talking = RadioEngine.talkingName

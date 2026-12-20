@@ -1,7 +1,13 @@
 package gt.forestal.radio
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.pm.PackageManager
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
+import android.os.Bundle
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -49,6 +55,8 @@ object RadioEngine {
     private const val TYPE_MSG: Byte = 2
     private const val SEP = '\u001F'
     private const val MSG_TTL = 5 // saltos maximos de reenvio en cadena
+    private const val TYPE_POS: Byte = 3
+    private const val POS_TTL = 3
 
     @Volatile var listener: Listener? = null
 
@@ -93,6 +101,156 @@ object RadioEngine {
     }
 
     fun peerNames(): List<String> = peers.values.toList().sorted()
+
+    // ---------------------------------------------------------------- posiciones (radar)
+    // Nearby no da distancia ni direccion: cada telefono comparte su GPS y el radar la calcula.
+
+    private class Pos(
+        val nick: String,
+        val lat: Double,
+        val lon: Double,
+        val acc: Int,
+        val senderTs: Long,
+        val rxTime: Long
+    )
+
+    @Volatile var myLocation: Location? = null
+        private set
+
+    private val positions = ConcurrentHashMap<String, Pos>()
+    private val seenPos = object : LinkedHashMap<String, Boolean>(128, 0.75f, false) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean =
+            size > 300
+    }
+    private var locationManager: LocationManager? = null
+    private var lastGpsTime = 0L
+    private var lastBeaconTime = 0L
+
+    private val locationListener = object : LocationListener {
+        override fun onLocationChanged(location: Location) {
+            val now = System.currentTimeMillis()
+            if (location.provider == LocationManager.GPS_PROVIDER) {
+                lastGpsTime = now
+            } else if (now - lastGpsTime < 20_000) {
+                return // hay GPS reciente, ignorar la ubicación por red
+            }
+            myLocation = location
+            maybeSendBeacon(false)
+            notifyUi()
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+        override fun onProviderEnabled(provider: String) {}
+        override fun onProviderDisabled(provider: String) {}
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startLocation(ctx: Context) {
+        val ok = ctx.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+            ctx.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (!ok) return
+        val lm = ctx.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        locationManager = lm
+        try {
+            lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 3000L, 0f, locationListener, Looper.getMainLooper())
+        } catch (e: Exception) {
+        }
+        try {
+            lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 5000L, 0f, locationListener, Looper.getMainLooper())
+        } catch (e: Exception) {
+        }
+        try {
+            val last = lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)
+            if (last != null && System.currentTimeMillis() - last.time < 60_000) myLocation = last
+        } catch (e: Exception) {
+        }
+    }
+
+    private fun stopLocation() {
+        try {
+            locationManager?.removeUpdates(locationListener)
+        } catch (e: Exception) {
+        }
+        locationManager = null
+    }
+
+    private fun markSeenPos(id: String): Boolean = synchronized(seenPos) {
+        if (seenPos.containsKey(id)) {
+            false
+        } else {
+            seenPos[id] = true
+            true
+        }
+    }
+
+    private fun encodePosition(id: String, key: String, lat: Double, lon: Double, acc: Int, ts: Long, ttl: Int): ByteArray {
+        val text = listOf(id, key, lat.toString(), lon.toString(), acc.toString(), ts.toString(), ttl.toString())
+            .joinToString(SEP.toString())
+        val raw = text.toByteArray(Charsets.UTF_8)
+        val out = ByteArray(raw.size + 1)
+        out[0] = TYPE_POS
+        System.arraycopy(raw, 0, out, 1, raw.size)
+        return out
+    }
+
+    private fun maybeSendBeacon(force: Boolean) {
+        val loc = myLocation ?: return
+        if (!running || peers.isEmpty()) return
+        val now = System.currentTimeMillis()
+        if (!force && now - lastBeaconTime < 5000) return
+        lastBeaconTime = now
+        val id = java.lang.Long.toHexString(Random.nextLong())
+        markSeenPos(id)
+        client.sendPayload(
+            peers.keys.toList(),
+            Payload.fromBytes(encodePosition(id, myName, loc.latitude, loc.longitude, loc.accuracy.toInt(), now, POS_TTL))
+        )
+    }
+
+    private fun handlePosition(fromId: String, b: ByteArray) {
+        val p = String(b, 1, b.size - 1, Charsets.UTF_8).split(SEP, limit = 7)
+        if (p.size < 7) return
+        val id = p[0]
+        val key = p[1]
+        val lat = p[2].toDoubleOrNull() ?: return
+        val lon = p[3].toDoubleOrNull() ?: return
+        val acc = p[4].toIntOrNull() ?: 0
+        val ts = p[5].toLongOrNull() ?: 0L
+        val ttl = p[6].toIntOrNull() ?: 0
+        if (key == myName) return
+        if (!markSeenPos(id)) return
+
+        val old = positions[key]
+        if (old == null || ts >= old.senderTs) {
+            positions[key] = Pos(nickOf(key), lat, lon, acc, ts, System.currentTimeMillis())
+            notifyUi()
+        }
+        if (ttl > 0) {
+            val others = peers.keys.filter { it != fromId }
+            if (others.isNotEmpty()) {
+                client.sendPayload(others, Payload.fromBytes(encodePosition(id, key, lat, lon, acc, ts, ttl - 1)))
+            }
+        }
+    }
+
+    /** Compañeros con ubicación, ordenados del más cercano al más lejano. */
+    fun radarEntries(): List<RadarEntry> {
+        val me = myLocation ?: return emptyList()
+        val now = System.currentTimeMillis()
+        val out = ArrayList<RadarEntry>()
+        val res = FloatArray(2)
+        for ((key, p) in positions) {
+            val age = (now - p.rxTime) / 1000
+            if (age > 300) continue
+            Location.distanceBetween(me.latitude, me.longitude, p.lat, p.lon, res)
+            var bearing = res[1]
+            if (bearing < 0f) bearing += 360f
+            out.add(RadarEntry(key, p.nick, res[0], bearing, age, p.acc))
+        }
+        out.sortBy { it.distance }
+        return out
+    }
 
     // ---------------------------------------------------------------- mensajes
 
@@ -188,6 +346,9 @@ object RadioEngine {
         myNick = cleanNick
         synchronized(messages) { messages.clear() }
         synchronized(seen) { seen.clear() }
+        synchronized(seenPos) { seenPos.clear() }
+        positions.clear()
+        startLocation(ctx.applicationContext)
         known.clear(); handshake.clear(); peers.clear()
 
         try {
@@ -220,6 +381,9 @@ object RadioEngine {
         } catch (e: Exception) {
             // nada que hacer
         }
+        stopLocation()
+        positions.clear()
+        myLocation = null
         peers.clear(); known.clear(); handshake.clear()
         playThread?.interrupt()
         playThread = null
@@ -291,6 +455,7 @@ object RadioEngine {
             if (result.status.isSuccess) {
                 peers[id] = nickOf(handshake[id] ?: known[id] ?: "?")
                 updateStatus()
+                maybeSendBeacon(true) // que el nuevo compañero vea mi posición enseguida
             } else {
                 handshake.remove(id)
                 scheduleRetry(id)
@@ -313,6 +478,10 @@ object RadioEngine {
             val b = payload.asBytes() ?: return
             if (b.size >= 2 && b[0] == TYPE_MSG) {
                 handleMessage(id, b)
+                return
+            }
+            if (b.size >= 2 && b[0] == TYPE_POS) {
+                handlePosition(id, b)
                 return
             }
             if (b.size < 2 || b[0] != TYPE_AUDIO || transmitting) return
