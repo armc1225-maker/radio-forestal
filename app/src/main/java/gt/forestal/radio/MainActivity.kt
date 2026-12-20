@@ -47,6 +47,7 @@ class MainActivity : Activity(), RadioEngine.Listener {
 
     private lateinit var nickEdit: EditText
     private lateinit var channelEdit: EditText
+    private lateinit var secretEdit: EditText
     private lateinit var connectBtn: Button
     private lateinit var disconnectBtn: Button
     private lateinit var setupPanel: LinearLayout
@@ -152,8 +153,10 @@ class MainActivity : Activity(), RadioEngine.Listener {
         })
         nickEdit = styledEdit("Tu nombre", prefs.getString("nick", "") ?: "")
         channelEdit = styledEdit("Canal (código del grupo)", prefs.getString("channel", "forestal") ?: "forestal")
+        secretEdit = styledEdit("Clave secreta (opcional, cifra todo)", prefs.getString("secret", "") ?: "")
         setupPanel.addView(nickEdit)
         setupPanel.addView(channelEdit)
+        setupPanel.addView(secretEdit)
         connectBtn = Button(this).apply {
             text = "Conectar"
             setOnClickListener { onConnectClicked() }
@@ -602,10 +605,12 @@ class MainActivity : Activity(), RadioEngine.Listener {
     private fun startRadio() {
         val nick = nickEdit.text.toString().trim().ifEmpty { "Radio" }
         val channel = channelEdit.text.toString().trim().ifEmpty { "forestal" }
-        prefs.edit().putString("nick", nick).putString("channel", channel).apply()
+        val secret = secretEdit.text.toString().trim()
+        prefs.edit().putString("nick", nick).putString("channel", channel).putString("secret", secret).apply()
         val i = Intent(this, RadioService::class.java)
             .putExtra(RadioService.EXTRA_NICK, nick)
             .putExtra(RadioService.EXTRA_CHANNEL, channel)
+            .putExtra(RadioService.EXTRA_SECRET, secret)
         ContextCompat.startForegroundService(this, i)
     }
 

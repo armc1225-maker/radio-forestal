@@ -34,6 +34,7 @@ class RadioService : Service() {
 
         val nick = intent?.getStringExtra(EXTRA_NICK) ?: "Radio"
         val channel = intent?.getStringExtra(EXTRA_CHANNEL) ?: "forestal"
+        val secret = intent?.getStringExtra(EXTRA_SECRET) ?: ""
 
         val notification = buildNotification(channel)
         if (Build.VERSION.SDK_INT >= 29) {
@@ -49,7 +50,7 @@ class RadioService : Service() {
             startForeground(NOTIF_ID, notification)
         }
 
-        RadioEngine.start(this, nick, channel)
+        RadioEngine.start(this, nick, channel, secret)
         return START_NOT_STICKY
     }
 
@@ -97,6 +98,7 @@ class RadioService : Service() {
         const val ACTION_STOP = "gt.forestal.radio.STOP"
         const val EXTRA_NICK = "nick"
         const val EXTRA_CHANNEL = "channel"
+        const val EXTRA_SECRET = "secret"
         private const val CHANNEL_ID = "radio_activa"
         private const val NOTIF_ID = 7
     }

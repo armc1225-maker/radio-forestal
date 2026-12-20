@@ -21,6 +21,13 @@ import android.os.Process
 import android.os.Vibrator
 import android.util.Base64
 import java.io.File
+import java.security.MessageDigest
+import java.security.SecureRandom
+import javax.crypto.Cipher
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.PBEKeySpec
+import javax.crypto.spec.SecretKeySpec
 import java.util.concurrent.Executors
 import com.google.android.gms.nearby.Nearby
 import com.google.android.gms.nearby.connection.AdvertisingOptions
@@ -209,10 +216,7 @@ object RadioEngine {
         lastBeaconTime = now
         val id = java.lang.Long.toHexString(Random.nextLong())
         markSeenPos(id)
-        client.sendPayload(
-            peers.keys.toList(),
-            Payload.fromBytes(encodePosition(id, myName, loc.latitude, loc.longitude, loc.accuracy.toInt(), now, POS_TTL))
-        )
+        sendSealed(peers.keys.toList(), encodePosition(id, myName, loc.latitude, loc.longitude, loc.accuracy.toInt(), now, POS_TTL))
     }
 
     private fun handlePosition(fromId: String, b: ByteArray) {
@@ -236,7 +240,7 @@ object RadioEngine {
         if (ttl > 0) {
             val others = peers.keys.filter { it != fromId }
             if (others.isNotEmpty()) {
-                client.sendPayload(others, Payload.fromBytes(encodePosition(id, key, lat, lon, acc, ts, ttl - 1)))
+                sendSealed(others, encodePosition(id, key, lat, lon, acc, ts, ttl - 1))
             }
         }
     }
@@ -282,10 +286,69 @@ object RadioEngine {
         notifyUi()
     }
 
+    // ---- cifrado opcional (AES-128-GCM, clave derivada de la clave secreta del grupo)
+    private var cryptoKey: SecretKeySpec? = null
+    private var keyTag = ""
+    private val rng = SecureRandom()
+
+    private fun setupCrypto(secret: String, ch: String) {
+        if (secret.isEmpty()) {
+            cryptoKey = null
+            keyTag = ""
+            return
+        }
+        val spec = PBEKeySpec(secret.toCharArray(), ("radioforestal:" + ch).toByteArray(Charsets.UTF_8), 5000, 128)
+        val raw = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA1").generateSecret(spec).encoded
+        cryptoKey = SecretKeySpec(raw, "AES")
+        val h = MessageDigest.getInstance("SHA-256").digest(("tag".toByteArray(Charsets.UTF_8)) + raw)
+        keyTag = h.take(4).joinToString("") { String.format("%02x", it) }
+    }
+
+    /** b[0] = tipo (queda a la vista); el resto va cifrado si hay clave. */
+    private fun sealBytes(b: ByteArray): ByteArray {
+        val key = cryptoKey ?: return b
+        val nonce = ByteArray(12).also { rng.nextBytes(it) }
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, nonce))
+        c.updateAAD(byteArrayOf(b[0]))
+        val ct = c.doFinal(b, 1, b.size - 1)
+        val out = ByteArray(1 + 12 + ct.size)
+        out[0] = b[0]
+        System.arraycopy(nonce, 0, out, 1, 12)
+        System.arraycopy(ct, 0, out, 13, ct.size)
+        return out
+    }
+
+    private fun openPayload(raw: ByteArray): ByteArray? {
+        val key = cryptoKey ?: return raw
+        if (raw.size < 1 + 12 + 16) return null
+        return try {
+            val c = Cipher.getInstance("AES/GCM/NoPadding")
+            c.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, raw, 1, 12))
+            c.updateAAD(byteArrayOf(raw[0]))
+            val pt = c.doFinal(raw, 13, raw.size - 13)
+            val out = ByteArray(1 + pt.size)
+            out[0] = raw[0]
+            System.arraycopy(pt, 0, out, 1, pt.size)
+            out
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun sendSealed(ids: List<String>, plain: ByteArray) {
+        if (ids.isEmpty()) return
+        try {
+            client.sendPayload(ids, Payload.fromBytes(sealBytes(plain)))
+        } catch (e: Exception) {
+            // no se pudo cifrar o enviar: se pierde este paquete
+        }
+    }
+
     // ---- historial guardado en el telefono (sobrevive al cierre de la app)
     private val io = Executors.newSingleThreadExecutor()
 
-    private fun historyFile(ctx: Context, ch: String) = File(ctx.filesDir, "hist_$ch.txt")
+    private fun historyFile(ctx: Context, ch: String) = File(ctx.filesDir, "hist_${ch}_$keyTag.txt")
 
     private fun saveHistory() {
         val ctx = appCtx ?: return
@@ -339,7 +402,7 @@ object RadioEngine {
         val now = System.currentTimeMillis()
         val recent = messagesSnapshot().filter { now - it.time < HIST_SEND_AGE_MS }.takeLast(HIST_MAX)
         for (m in recent) {
-            client.sendPayload(id, Payload.fromBytes(encodeMessage(TYPE_HIST, m.id, m.sender, m.kind, 0, m.time, m.body)))
+            sendSealed(listOf(id), encodeMessage(TYPE_HIST, m.id, m.sender, m.kind, 0, m.time, m.body))
         }
     }
 
@@ -365,7 +428,7 @@ object RadioEngine {
         markSeen(id)
         val now = System.currentTimeMillis()
         addMessage(ChatMsg(id, myNick, kind, clean, now, true))
-        client.sendPayload(peers.keys.toList(), Payload.fromBytes(encodeMessage(TYPE_MSG, id, myNick, kind, MSG_TTL, now, clean)))
+        sendSealed(peers.keys.toList(), encodeMessage(TYPE_MSG, id, myNick, kind, MSG_TTL, now, clean))
         return true
     }
 
@@ -393,7 +456,7 @@ object RadioEngine {
         if (ttl > 0) {
             val others = peers.keys.filter { it != fromId }
             if (others.isNotEmpty()) {
-                client.sendPayload(others, Payload.fromBytes(encodeMessage(TYPE_MSG, mid, sender, kind, ttl - 1, ts, body)))
+                sendSealed(others, encodeMessage(TYPE_MSG, mid, sender, kind, ttl - 1, ts, body))
             }
         }
     }
@@ -412,11 +475,18 @@ object RadioEngine {
 
     // ---------------------------------------------------------------- inicio / fin
 
-    fun start(ctx: Context, nick: String, channelCode: String) {
+    fun start(ctx: Context, nick: String, channelCode: String, secret: String = "") {
         if (running) return
         client = Nearby.getConnectionsClient(ctx.applicationContext)
         channel = channelCode.trim().lowercase().replace(" ", "").ifEmpty { "forestal" }
-        serviceId = "gt.forestal.radio.$channel"
+        try {
+            setupCrypto(secret.trim(), channel)
+        } catch (e: Exception) {
+            cryptoKey = null
+            keyTag = ""
+        }
+        // solo se conectan teléfonos con el mismo canal y la misma clave
+        serviceId = "gt.forestal.radio.$channel" + (if (keyTag.isNotEmpty()) ".$keyTag" else "")
         val cleanNick = nick.trim().replace("#", "").ifEmpty { "Radio" }
         myName = cleanNick + "#" + (1000 + Random.nextInt(9000))
         running = true
@@ -555,7 +625,8 @@ object RadioEngine {
     private val payloadCallback = object : PayloadCallback() {
         override fun onPayloadReceived(id: String, payload: Payload) {
             if (payload.type != Payload.Type.BYTES) return
-            val b = payload.asBytes() ?: return
+            val raw = payload.asBytes() ?: return
+            val b = openPayload(raw) ?: return // clave distinta o dato alterado: se ignora
             if (b.size >= 2 && b[0] == TYPE_MSG) {
                 handleMessage(id, b)
                 return
@@ -701,7 +772,7 @@ object RadioEngine {
                 for (i in 0 until FRAME_SAMPLES) out[i + 1] = mulawEncode(pcm[i].toInt())
 
                 val ids = peers.keys.toList()
-                if (ids.isNotEmpty()) client.sendPayload(ids, Payload.fromBytes(out))
+                if (ids.isNotEmpty()) sendSealed(ids, out)
             }
         } finally {
             try {
