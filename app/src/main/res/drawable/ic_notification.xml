@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!--
+      "BIT" wordmark from the launcher icon, redrawn on a 24dp grid with 2dp
+      strokes so it stays legible at status-bar size. Small icons are alpha-only;
+      the B counters are cut out with the even-odd fill rule.
+    -->
+    <path
+        android:fillColor="@android:color/white"
+        android:fillType="evenOdd"
+        android:pathData="M2,7H6Q8,7 8,9V10Q8,11.2 7,12Q8,12.8 8,14V15Q8,17 6,17H2Z M4,9H6V11H4Z M4,13H6V15H4Z M9.5,7H13.5V9H12.5V15H13.5V17H9.5V15H10.5V9H9.5Z M15,7H22V9H19.5V17H17.5V9H15Z" />
+</vector>

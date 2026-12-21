@@ -1,0 +1,1060 @@
+package com.bitchat.android.services
+
+import android.content.Context
+import android.util.Log
+import com.bitchat.android.favorites.FavoriteControlMessage
+import com.bitchat.android.mesh.MeshService
+import com.bitchat.android.model.DeliveryStatus
+import com.bitchat.android.model.ReadReceipt
+import com.bitchat.android.nostr.AccountNostrConversations
+import com.bitchat.android.nostr.GeohashAliasRegistry
+import com.bitchat.android.nostr.GeohashConversationRegistry
+import com.bitchat.android.nostr.NostrIdentityBridge
+import com.bitchat.android.nostr.NostrProtocol
+import com.bitchat.android.nostr.NostrTransport
+import com.bitchat.android.util.AppConstants
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Routes messages between local mesh transports and Nostr, matching iOS behavior,
+ * backed by a Keystore-sealed persistent DM outbox that survives process death.
+ */
+class MessageRouter private constructor(
+    private val context: Context,
+    private var mesh: MeshService,
+    private val nostr: NostrTransport,
+    private val outboxStore: MessageOutboxStore
+) {
+    enum class RouteResult {
+        MESH,
+        NOSTR,
+        QUEUED,
+        DROPPED
+    }
+
+    private data class QueuedMessage(
+        val content: String,
+        val nickname: String,
+        val messageID: String,
+        val enqueuedAtMs: Long,
+        val sendAttempts: Int = 0,
+        val lastAttemptAtMs: Long = 0L
+    )
+
+    private data class ConversationRetry(
+        val handshakeAttempts: Int,
+        val nextHandshakeAttemptAtMs: Long
+    )
+
+    private sealed interface PersistenceOp {
+        data class Load(val generation: Long) : PersistenceOp
+        data class Save(val generation: Long) : PersistenceOp
+        data class ReconcileDeferred(val generation: Long, val nowMs: Long) : PersistenceOp
+        data class Wipe(val result: CompletableDeferred<Boolean>) : PersistenceOp
+        data class Barrier(val done: CompletableDeferred<Unit>) : PersistenceOp
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    companion object {
+        private const val TAG = "MessageRouter"
+        private const val OUTBOX_TICK_MS = AppConstants.Router.OUTBOX_TICK_MS
+        private const val OUTBOX_MESSAGE_TTL_MS = AppConstants.Router.OUTBOX_MESSAGE_TTL_MS
+        private const val OUTBOX_MAX_PER_PEER = AppConstants.Router.OUTBOX_MAX_PER_PEER
+        private const val OUTBOX_MAX_TOTAL = AppConstants.Router.OUTBOX_MAX_TOTAL
+        private const val OUTBOX_MAX_SEND_ATTEMPTS = AppConstants.Router.OUTBOX_MAX_SEND_ATTEMPTS
+        private val OUTBOX_RETRY_BACKOFF_MS = AppConstants.Router.OUTBOX_RETRY_BACKOFF_MS
+        private val HANDSHAKE_RETRY_BACKOFF_MS = AppConstants.Router.HANDSHAKE_RETRY_BACKOFF_MS
+        internal const val EXPIRED_FAILURE_REASON = "Message expired before delivery"
+
+        @Volatile private var INSTANCE: MessageRouter? = null
+        internal var disableSchedulerForTesting = false
+        internal var outboxStoreFactory: (Context) -> MessageOutboxStore = { MessageOutboxStore(it) }
+        internal var defaultClock: () -> Long = { System.currentTimeMillis() }
+        internal var persistenceDispatcherFactory: () -> CoroutineDispatcher = {
+            Dispatchers.IO.limitedParallelism(1)
+        }
+
+        fun tryGetInstance(): MessageRouter? = INSTANCE
+
+        fun getInstance(context: Context, mesh: MeshService): MessageRouter {
+            val appContext = context.applicationContext
+            val instance = INSTANCE ?: synchronized(this) {
+                INSTANCE ?: run {
+                    val nostr = NostrTransport.getInstance(appContext)
+                    val store = outboxStoreFactory(appContext)
+                    MessageRouter(appContext, mesh, nostr, store).also { created ->
+                        // Register for favorites changes to flush outbox
+                        try {
+                            com.bitchat.android.favorites.FavoritesPersistenceService.shared.addListener(created.favoriteListener)
+                        } catch (_: Exception) {}
+                        INSTANCE = created
+                    }
+                }
+            }
+            // Always update mesh reference and sync peer ID, and make sure the retry
+            // scheduler is running (it is stopped together with MeshForegroundService).
+            instance.mesh = mesh
+            @Suppress("USELESS_ELVIS")
+            val peerId: String? = mesh.myPeerID
+            if (peerId != null) {
+                instance.nostr.senderPeerID = peerId
+            }
+            instance.startOutboxScheduler()
+            return instance
+        }
+
+        /**
+         * Wipes the persistent outbox even if [MessageRouter] was never instantiated in this
+         * process. Returns true only if the Keystore key and backing files were confirmed erased.
+         */
+        fun panicClear(context: Context): Boolean {
+            val live = synchronized(this) { INSTANCE }
+            return if (live != null) {
+                live.clearAllAndWipe()
+            } else {
+                runCatching { outboxStoreFactory(context.applicationContext).wipe() }
+                    .getOrDefault(false)
+            }
+        }
+
+        internal fun resetForTesting() {
+            INSTANCE?.schedulerScope?.cancel()
+            INSTANCE?.persistenceScope?.cancel()
+            INSTANCE = null
+            outboxStoreFactory = { MessageOutboxStore(it) }
+            defaultClock = { System.currentTimeMillis() }
+            persistenceDispatcherFactory = { Dispatchers.IO.limitedParallelism(1) }
+        }
+    }
+
+    // Outbox: conversationID -> queued/unacknowledged messages, oldest first
+    private val outbox = ConcurrentHashMap<String, MutableList<QueuedMessage>>()
+
+    // Per-conversation handshake retry state for queued messages
+    private val retryState = ConcurrentHashMap<String, ConversationRetry>()
+
+    private val schedulerScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+    private var schedulerJob: kotlinx.coroutines.Job? = null
+    private val outboxWakeup = Channel<Unit>(Channel.CONFLATED)
+
+    // All outbox Keystore/file I/O runs strictly serialized off the caller/main thread.
+    private val persistenceDispatcher = persistenceDispatcherFactory()
+    private val persistenceScope = CoroutineScope(persistenceDispatcher + SupervisorJob())
+    private val persistenceOps = Channel<PersistenceOp>(Channel.UNLIMITED)
+    private var persistenceGeneration: Long = 0L
+    private var initialLoadCompleted: Boolean = false
+    private var deferredRecoveryActive: Boolean = false
+    private var stateRevision: Long = 0L
+    private var persistedRevision: Long = 0L
+    private var persistenceFailureAttempts: Int = 0
+    private var nextPersistenceRetryAtMs: Long = 0L
+    private val pendingPreLoadAcks = mutableListOf<Pair<String, Set<String>>>()
+
+    // Injectable clock for tests
+    internal var clock: () -> Long = defaultClock
+
+    // Called with the messageID of queued messages that expired or were evicted
+    var onMessageExpired: ((String) -> Unit)? = null
+
+    init {
+        startPersistenceWorker()
+        persistenceOps.trySend(PersistenceOp.Load(persistenceGeneration))
+        startOutboxScheduler()
+    }
+
+    fun clearAll() {
+        val deferred = CompletableDeferred<Boolean>()
+        synchronized(this) {
+            persistenceGeneration++
+            initialLoadCompleted = true
+            deferredRecoveryActive = false
+            stateRevision = 0L
+            persistedRevision = 0L
+            persistenceFailureAttempts = 0
+            nextPersistenceRetryAtMs = 0L
+            pendingPreLoadAcks.clear()
+            outbox.clear()
+            retryState.clear()
+        }
+        persistenceOps.trySend(PersistenceOp.Wipe(deferred))
+        Log.d(TAG, "Cleared all MessageRouter outbox messages and retry state")
+    }
+
+    internal fun clearAllAndWipe(): Boolean {
+        val deferred = CompletableDeferred<Boolean>()
+        synchronized(this) {
+            persistenceGeneration++
+            initialLoadCompleted = true
+            deferredRecoveryActive = false
+            stateRevision = 0L
+            persistedRevision = 0L
+            persistenceFailureAttempts = 0
+            nextPersistenceRetryAtMs = 0L
+            pendingPreLoadAcks.clear()
+            outbox.clear()
+            retryState.clear()
+        }
+        if (!persistenceOps.trySend(PersistenceOp.Wipe(deferred)).isSuccess) {
+            return runCatching { outboxStore.wipe() }.getOrDefault(false)
+        }
+        val wiped = runCatching { runBlocking { deferred.await() } }.getOrDefault(false)
+        Log.d(TAG, "Panic-cleared MessageRouter outbox (wiped=$wiped)")
+        return wiped
+    }
+
+    /** Waits until all previously queued persistence operations have finished on the I/O worker. */
+    internal fun flushPersistenceForTesting() {
+        val done = CompletableDeferred<Unit>()
+        if (persistenceOps.trySend(PersistenceOp.Barrier(done)).isSuccess) {
+            runBlocking { done.await() }
+        }
+    }
+
+    private fun startPersistenceWorker() {
+        persistenceScope.launch {
+            for (op in persistenceOps) {
+                when (op) {
+                    is PersistenceOp.Load -> handleLoadOp(op.generation)
+                    is PersistenceOp.Save -> handleSaveOp(op.generation)
+                    is PersistenceOp.ReconcileDeferred -> handleReconcileDeferredOp(op.generation, op.nowMs)
+                    is PersistenceOp.Wipe -> {
+                        val wiped = runCatching { outboxStore.wipe() }.getOrDefault(false)
+                        op.result.complete(wiped)
+                    }
+                    is PersistenceOp.Barrier -> op.done.complete(Unit)
+                }
+            }
+        }
+    }
+
+    // Listener for favorites changes to flush outbox when npub mapping appears/changes
+    private val favoriteListener = object : com.bitchat.android.favorites.FavoritesChangeListener {
+        override fun onFavoriteChanged(noiseKeyHex: String) {
+            flushOutboxFor(noiseKeyHex)
+            ContactIdentityResolver.peerIdForNoiseKeyHex(noiseKeyHex)?.let { flushOutboxFor(it) }
+        }
+
+        override fun onAllCleared() {
+        }
+    }
+
+    fun sendPrivate(content: String, toPeerID: String, recipientNickname: String, messageID: String): RouteResult {
+        // A nostr_<16hex> conversation is a geohash DM iff it has a recorded source geohash.
+        val sourceGeohash = GeohashConversationRegistry.get(toPeerID)
+        if (sourceGeohash != null) {
+            Log.d(TAG, "Routing PM via Nostr (geohash) to alias ${toPeerID.take(12)}… id=${messageID.take(8)}…")
+            val recipientHex = GeohashAliasRegistry.get(toPeerID)
+            if (recipientHex != null) {
+                nostr.sendPrivateMessageGeohash(content, recipientHex, messageID, sourceGeohash)
+                return RouteResult.NOSTR
+            }
+            return RouteResult.DROPPED
+        }
+
+        val now = clock()
+        val resolution = ContactDirectory.resolve(toPeerID)
+        val conversationID = resolution.conversationID
+        val meshTarget = resolution.meshPeerID ?: toPeerID.takeIf { ContactIdentityResolver.isMeshPeerId(it) }
+        val nostrTarget = resolution.noiseKeyHex ?: toPeerID
+        val hasMesh = meshTarget?.let { isConnected(mesh, it) } == true
+        if (meshTarget != null && isReady(mesh, meshTarget)) {
+            Log.d(TAG, "Routing PM via mesh to $meshTarget msg_id=${messageID.take(8)}…")
+            mesh.sendPrivateMessage(content, meshTarget, recipientNickname, messageID)
+            enqueue(
+                conversationID,
+                QueuedMessage(
+                    content = content,
+                    nickname = recipientNickname,
+                    messageID = messageID,
+                    enqueuedAtMs = now,
+                    sendAttempts = 1,
+                    lastAttemptAtMs = now
+                )
+            )
+            return RouteResult.MESH
+        } else if (canSendViaNostr(nostrTarget)) {
+            Log.d(TAG, "Routing PM via Nostr to ${conversationID.take(32)}… msg_id=${messageID.take(8)}…")
+            nostr.sendPrivateMessage(content, nostrTarget, recipientNickname, messageID)
+            enqueue(
+                conversationID,
+                QueuedMessage(
+                    content = content,
+                    nickname = recipientNickname,
+                    messageID = messageID,
+                    enqueuedAtMs = now,
+                    sendAttempts = 1,
+                    lastAttemptAtMs = now
+                )
+            )
+            return RouteResult.NOSTR
+        } else {
+            val accountPubkey = resolveAccountDmPubkey(conversationID, toPeerID)
+            if (accountPubkey != null) {
+                // A plain NIP-17 client would drop it, and it may not fit the envelope at all.
+                if (isStandardNip17PlaintextPeer(toPeerID, conversationID) &&
+                    !NostrProtocol.fitsStandardNip17Plaintext(content)
+                ) {
+                    Log.w(TAG, "Dropped oversized plain NIP-17 message id=${messageID.take(8)}…")
+                    return RouteResult.DROPPED
+                }
+                Log.d(TAG, "Routing account DM via Nostr to ${accountPubkey.take(16)}… msg_id=${messageID.take(8)}…")
+                nostr.sendAccountDirectMessage(content, accountPubkey, messageID)
+                return RouteResult.NOSTR
+            }
+            Log.d(TAG, "Queued PM for $conversationID (no mesh, no Nostr mapping) msg_id=${messageID.take(8)}…")
+            enqueue(
+                conversationID,
+                QueuedMessage(
+                    content = content,
+                    nickname = recipientNickname,
+                    messageID = messageID,
+                    enqueuedAtMs = now,
+                    sendAttempts = 0,
+                    lastAttemptAtMs = 0L
+                )
+            )
+            Log.d(TAG, "Initiating noise handshake after queueing PM for ${conversationID.take(16)}…")
+            if (hasMesh) kickHandshake(conversationID, meshTarget, immediate = true)
+            return RouteResult.QUEUED
+        }
+    }
+
+    /**
+     * Marks a private message as acknowledged (via delivery ACK or read receipt) for [peerID],
+     * removing it from the outbox only within that peer's resolved conversation/alias scope.
+     */
+    @Synchronized
+    fun onMessageAcknowledged(messageID: String, peerID: String) {
+        if (messageID.isEmpty()) return
+        val scopes = matchingPeerScopes(peerID)
+        if (scopes.isEmpty()) return
+
+        if (!initialLoadCompleted || deferredRecoveryActive) {
+            pendingPreLoadAcks.add(messageID to scopes)
+            if (outboxStore.isLoadDeferred) {
+                outboxStore.recordAcknowledgment(messageID, scopes)
+            }
+        } else if (outboxStore.isLoadDeferred) {
+            outboxStore.recordAcknowledgment(messageID, scopes)
+        }
+
+        var removed = false
+        for (bucketKey in outbox.keys.toList()) {
+            if (!bucketMatchesPeer(bucketKey, scopes)) continue
+            val queue = outbox[bucketKey] ?: continue
+            val before = queue.size
+            queue.removeAll { it.messageID == messageID }
+            if (queue.size != before) {
+                removed = true
+            }
+            if (queue.isEmpty()) {
+                outbox.remove(bucketKey, queue)
+                retryState.remove(bucketKey)
+            }
+        }
+        if (removed) {
+            persistOutboxLocked()
+        }
+    }
+
+    /**
+     * Whether BitChat private messages (including remote media references) reach this contact
+     * through Nostr relays. False for geohash DMs and for standard NIP-17 plaintext peers so
+     * BitChat-specific `[bitchat-media:v1:...]` envelopes never leak to external Nostr clients.
+     */
+    fun canReachOverInternet(peerID: String): Boolean {
+        val conversationID = ContactDirectory.canonicalConversationId(peerID)
+        if (GeohashConversationRegistry.get(peerID) != null ||
+            GeohashConversationRegistry.get(conversationID) != null
+        ) {
+            return false
+        }
+        if (isStandardNip17PlaintextPeer(peerID, conversationID)) return false
+        return canSendViaNostr(conversationID)
+    }
+
+    /** Sends through Nostr even if the mesh is available. Returns false if there is no such route. */
+    fun sendOverInternet(
+        content: String,
+        toPeerID: String,
+        recipientNickname: String,
+        messageID: String
+    ): Boolean {
+        if (!canReachOverInternet(toPeerID)) return false
+        val nostrTarget = ContactDirectory.resolve(toPeerID).noiseKeyHex ?: toPeerID
+        nostr.sendPrivateMessage(content, nostrTarget, recipientNickname, messageID)
+        return true
+    }
+
+    fun sendReadReceipt(receipt: ReadReceipt, toPeerID: String) {
+        val sourceGeohash = GeohashConversationRegistry.get(toPeerID)
+        if (sourceGeohash != null) {
+            val recipientHex = GeohashAliasRegistry.get(toPeerID) ?: return
+            val geoIdentity = runCatching { NostrIdentityBridge.deriveIdentity(sourceGeohash, context) }.getOrNull()
+                ?: return
+            nostr.sendReadReceiptGeohash(receipt.originalMessageID, recipientHex, geoIdentity)
+            return
+        }
+
+        val resolution = ContactDirectory.resolve(toPeerID)
+        val meshTarget = resolution.meshPeerID ?: toPeerID.takeIf { ContactIdentityResolver.isMeshPeerId(it) }
+        val nostrTarget = resolution.noiseKeyHex ?: toPeerID
+        if (meshTarget != null && isReady(mesh, meshTarget)) {
+            Log.d(TAG, "Routing READ via mesh to ${meshTarget.take(8)}… id=${receipt.originalMessageID.take(8)}…")
+            mesh.sendReadReceipt(receipt.originalMessageID, meshTarget, mesh.getPeerNicknames()[meshTarget] ?: mesh.myPeerID)
+        } else if (!isStandardNip17PlaintextPeer(toPeerID, resolution.conversationID)) {
+            Log.d(TAG, "Routing READ via Nostr to ${toPeerID.take(8)}… id=${receipt.originalMessageID.take(8)}…")
+            nostr.sendReadReceipt(receipt, nostrTarget)
+        }
+    }
+
+    fun sendDeliveryAck(messageID: String, toPeerID: String) {
+        // Mesh delivery ACKs are sent by the receiver automatically.
+        // Only route via Nostr when mesh path isn't available or when this is a geohash DM.
+        val sourceGeohash = GeohashConversationRegistry.get(toPeerID)
+        if (sourceGeohash != null) {
+            val recipientHex = GeohashAliasRegistry.get(toPeerID) ?: return
+            val geoIdentity = runCatching { NostrIdentityBridge.deriveIdentity(sourceGeohash, context) }.getOrNull()
+                ?: return
+            nostr.sendDeliveryAckGeohash(messageID, recipientHex, geoIdentity)
+            return
+        }
+        val resolution = ContactDirectory.resolve(toPeerID)
+        if (isStandardNip17PlaintextPeer(toPeerID, resolution.conversationID)) return
+        val meshTarget = resolution.meshPeerID ?: toPeerID.takeIf { ContactIdentityResolver.isMeshPeerId(it) }
+        if (!(meshTarget != null && (mesh.getPeerInfo(meshTarget)?.isConnected == true) && mesh.hasEstablishedSession(meshTarget))) {
+            nostr.sendDeliveryAck(messageID, resolution.noiseKeyHex ?: toPeerID)
+        }
+    }
+
+    fun sendFavoriteNotification(toPeerID: String, isFavorite: Boolean) {
+        val resolution = ContactDirectory.resolve(toPeerID)
+        val meshTarget = resolution.meshPeerID ?: toPeerID.takeIf { ContactIdentityResolver.isMeshPeerId(it) }
+        if (meshTarget != null && mesh.getPeerInfo(meshTarget)?.isConnected == true && mesh.hasEstablishedSession(meshTarget)) {
+            val myNpub = try { com.bitchat.android.nostr.NostrIdentityBridge.getCurrentNostrIdentity(context)?.npub } catch (_: Exception) { null }
+            val content = FavoriteControlMessage.encode(isFavorite, myNpub)
+            val nickname = mesh.getPeerNicknames()[meshTarget] ?: meshTarget
+            mesh.sendPrivateMessage(content, meshTarget, nickname, null)
+        } else {
+            nostr.sendFavoriteNotification(resolution.noiseKeyHex ?: toPeerID, isFavorite)
+        }
+    }
+
+    // Flush due queued/unacknowledged messages for a specific peerID.
+    // All outbox mutations happen under the router monitor so concurrent enqueues or ACKs
+    // remain consistent with persistence.
+    @Synchronized
+    fun flushOutboxFor(peerID: String) {
+        flushOutboxForLocked(peerID, clock())
+    }
+
+    private fun flushOutboxForLocked(peerID: String, nowMs: Long) {
+        val scopes = matchingPeerScopes(peerID)
+        val matchingBuckets = outbox.keys.toList().filter { bucketMatchesPeer(it, scopes) }
+        if (matchingBuckets.isEmpty()) return
+
+        var mutated = false
+        for (bucketKey in matchingBuckets) {
+            val queued = outbox[bucketKey] ?: continue
+            if (queued.isEmpty()) continue
+
+            val resolution = ContactDirectory.resolve(bucketKey)
+            val meshTarget = resolution.meshPeerID
+                ?: bucketKey.takeIf { ContactIdentityResolver.isMeshPeerId(it) }
+                ?: peerID.takeIf { ContactIdentityResolver.isMeshPeerId(it) }
+            val nostrTarget = resolution.noiseKeyHex ?: bucketKey
+            val meshReady = meshTarget != null && isReady(mesh, meshTarget)
+            val nostrReady = !meshReady && canSendViaNostr(nostrTarget)
+            if (!meshReady && !nostrReady) continue
+
+            var sentCount = 0
+            for (i in queued.indices) {
+                val entry = queued[i]
+                if (!isDueForSend(entry, nowMs)) continue
+                if (meshReady && meshTarget != null) {
+                    mesh.sendPrivateMessage(entry.content, meshTarget, entry.nickname, entry.messageID)
+                } else {
+                    nostr.sendPrivateMessage(entry.content, nostrTarget, entry.nickname, entry.messageID)
+                }
+                queued[i] = entry.copy(
+                    sendAttempts = entry.sendAttempts + 1,
+                    lastAttemptAtMs = nowMs
+                )
+                sentCount++
+                mutated = true
+            }
+            if (sentCount > 0) {
+                Log.d(TAG, "Flushed $sentCount outbox message(s) for ${bucketKey.take(16)}…")
+            }
+        }
+        if (mutated) {
+            persistOutboxLocked()
+            outboxWakeup.trySend(Unit)
+        }
+    }
+
+    // Flush everything (rarely used)
+    fun flushAllOutbox() {
+        outbox.keys.toList().forEach { flushOutboxFor(it) }
+    }
+
+    @Synchronized
+    internal fun pendingMessageCount(): Int = outbox.values.sumOf { it.size }
+
+    private fun handleLoadOp(generation: Long) {
+        if (synchronized(this) { generation != persistenceGeneration }) return
+        val loaded = outboxStore.load()
+        var shouldSave = false
+        synchronized(this) {
+            if (generation != persistenceGeneration) return
+            initialLoadCompleted = true
+            when (loaded) {
+                is MessageOutboxStore.LoadResult.Data -> {
+                    val hadPreLoadInMemory = outbox.isNotEmpty()
+                    val acks = pendingPreLoadAcks.toList()
+                    pendingPreLoadAcks.clear()
+                    val changed = mergeDurableEntriesLocked(loaded.entries, clock(), acks)
+                    if (changed || hadPreLoadInMemory) {
+                        stateRevision++
+                        nextPersistenceRetryAtMs = 0L
+                        shouldSave = true
+                    }
+                    if (outbox.isNotEmpty()) {
+                        outboxWakeup.trySend(Unit)
+                    }
+                }
+                MessageOutboxStore.LoadResult.Empty -> {
+                    pendingPreLoadAcks.clear()
+                    if (outbox.isNotEmpty()) {
+                        stateRevision++
+                        nextPersistenceRetryAtMs = 0L
+                        shouldSave = true
+                    }
+                }
+                MessageOutboxStore.LoadResult.Unavailable -> {
+                    Log.w(TAG, "Outbox store unavailable at startup; deferring load until Keystore recovers")
+                    deferredRecoveryActive = true
+                    pendingPreLoadAcks.forEach { (messageID, scopes) ->
+                        outboxStore.recordAcknowledgment(messageID, scopes)
+                    }
+                    outboxWakeup.trySend(Unit)
+                }
+            }
+        }
+        if (shouldSave) {
+            handleSaveOp(generation)
+        }
+    }
+
+    private fun handleSaveOp(generation: Long) {
+        val (snapshot, rev) = synchronized(this) {
+            if (generation != persistenceGeneration) return
+            snapshotEntriesLocked() to stateRevision
+        }
+        val wasDeferred = outboxStore.isLoadDeferred
+        val result = outboxStore.saveAndReconcile(snapshot)
+        var needsResave = false
+        synchronized(this) {
+            if (generation != persistenceGeneration) return
+            if (result.saved) {
+                if (rev > persistedRevision) persistedRevision = rev
+                persistenceFailureAttempts = 0
+                nextPersistenceRetryAtMs = 0L
+                val merged = result.mergedEntries
+                if (wasDeferred && merged != null) {
+                    val acks = pendingPreLoadAcks.toList()
+                    pendingPreLoadAcks.clear()
+                    deferredRecoveryActive = false
+                    if (mergeDurableEntriesLocked(merged, clock(), acks)) {
+                        stateRevision++
+                        needsResave = true
+                    }
+                    if (outbox.isNotEmpty()) {
+                        outboxWakeup.trySend(Unit)
+                    }
+                }
+            } else {
+                persistenceFailureAttempts++
+                nextPersistenceRetryAtMs = clock() + persistenceRetryBackoffMs(persistenceFailureAttempts)
+                outboxWakeup.trySend(Unit)
+            }
+        }
+        if (needsResave) {
+            persistenceOps.trySend(PersistenceOp.Save(generation))
+        }
+    }
+
+    private fun handleReconcileDeferredOp(generation: Long, nowMs: Long) {
+        val (snapshot, rev) = synchronized(this) {
+            if (generation != persistenceGeneration) return
+            if (!outboxStore.isLoadDeferred) return
+            snapshotEntriesLocked() to stateRevision
+        }
+        val reconciled = outboxStore.saveAndReconcile(snapshot)
+        var needsResave = false
+        synchronized(this) {
+            if (generation != persistenceGeneration) return
+            if (reconciled.saved) {
+                if (rev > persistedRevision) persistedRevision = rev
+                persistenceFailureAttempts = 0
+                nextPersistenceRetryAtMs = 0L
+                val merged = reconciled.mergedEntries
+                if (merged != null) {
+                    val acks = pendingPreLoadAcks.toList()
+                    pendingPreLoadAcks.clear()
+                    deferredRecoveryActive = false
+                    if (mergeDurableEntriesLocked(merged, nowMs, acks)) {
+                        stateRevision++
+                        needsResave = true
+                    }
+                    if (outbox.isNotEmpty()) {
+                        outboxWakeup.trySend(Unit)
+                    }
+                }
+            } else {
+                persistenceFailureAttempts++
+                nextPersistenceRetryAtMs = nowMs + persistenceRetryBackoffMs(persistenceFailureAttempts)
+                outboxWakeup.trySend(Unit)
+            }
+        }
+        if (needsResave) {
+            persistenceOps.trySend(PersistenceOp.Save(generation))
+        }
+    }
+
+    private fun mergeDurableEntriesLocked(
+        entries: List<PersistedOutboxEntry>,
+        nowMs: Long,
+        preLoadAcks: List<Pair<String, Set<String>>>
+    ): Boolean {
+        var mutated = false
+        for (persisted in entries) {
+            if (preLoadAcks.any { (ackId, scopes) ->
+                    ackId == persisted.messageID && bucketMatchesPeer(persisted.conversationID, scopes)
+                }
+            ) {
+                mutated = true
+                continue
+            }
+            val queued = QueuedMessage(
+                content = persisted.content,
+                nickname = persisted.nickname,
+                messageID = persisted.messageID,
+                enqueuedAtMs = persisted.enqueuedAtMs,
+                sendAttempts = persisted.sendAttempts,
+                lastAttemptAtMs = persisted.lastAttemptAtMs
+            )
+            if (isExpired(queued, nowMs)) {
+                Log.w(TAG, "Expiring persisted PM on startup for ${persisted.conversationID.take(16)}… msg_id=${persisted.messageID.take(8)}…")
+                notifyExpired(persisted.messageID)
+                mutated = true
+                continue
+            }
+            val queue = outbox.getOrPut(persisted.conversationID) { mutableListOf() }
+            if (queue.none { it.messageID == queued.messageID }) {
+                queue.add(queued)
+                queue.sortBy { it.enqueuedAtMs }
+            }
+        }
+        if (enforceCapsLocked()) {
+            mutated = true
+        }
+        return mutated
+    }
+
+    @Synchronized
+    private fun enqueue(conversationID: String, entry: QueuedMessage) {
+        val queue = outbox.getOrPut(conversationID) { mutableListOf() }
+        val existingIndex = queue.indexOfFirst { it.messageID == entry.messageID }
+        if (existingIndex >= 0) {
+            queue[existingIndex] = entry
+        } else {
+            queue.add(entry)
+        }
+        enforceCapsLocked()
+        persistOutboxLocked()
+        outboxWakeup.trySend(Unit)
+    }
+
+    private fun enforceCapsLocked(): Boolean {
+        var evictedAny = false
+        for (conversationID in outbox.keys.toList()) {
+            val queue = outbox[conversationID] ?: continue
+            while (queue.size > OUTBOX_MAX_PER_PEER) {
+                val evicted = queue.removeAt(0)
+                Log.w(TAG, "Outbox full for ${conversationID.take(16)}…; evicting oldest msg_id=${evicted.messageID.take(8)}…")
+                notifyExpired(evicted.messageID)
+                evictedAny = true
+            }
+            if (queue.isEmpty()) {
+                outbox.remove(conversationID, queue)
+                retryState.remove(conversationID)
+            }
+        }
+
+        var total = outbox.values.sumOf { it.size }
+        while (total > OUTBOX_MAX_TOTAL) {
+            var oldestConv: String? = null
+            var oldestEntry: QueuedMessage? = null
+            for ((conv, queue) in outbox) {
+                val candidate = queue.firstOrNull() ?: continue
+                val current = oldestEntry
+                if (current == null ||
+                    candidate.enqueuedAtMs < current.enqueuedAtMs ||
+                    (candidate.enqueuedAtMs == current.enqueuedAtMs && conv < (oldestConv ?: ""))
+                ) {
+                    oldestConv = conv
+                    oldestEntry = candidate
+                }
+            }
+            val targetConv = oldestConv ?: break
+            val targetQueue = outbox[targetConv] ?: break
+            val evicted = targetQueue.removeAt(0)
+            if (targetQueue.isEmpty()) {
+                outbox.remove(targetConv, targetQueue)
+                retryState.remove(targetConv)
+            }
+            total--
+            evictedAny = true
+            Log.w(TAG, "Global outbox cap ($OUTBOX_MAX_TOTAL) reached; evicting oldest msg_id=${evicted.messageID.take(8)}…")
+            notifyExpired(evicted.messageID)
+        }
+        return evictedAny
+    }
+
+    private fun persistOutboxLocked() {
+        stateRevision++
+        nextPersistenceRetryAtMs = 0L
+        persistenceOps.trySend(PersistenceOp.Save(persistenceGeneration))
+    }
+
+    private fun hasUnsavedChangesLocked(): Boolean = stateRevision > persistedRevision
+
+    private fun hasSchedulerWork(): Boolean = synchronized(this) {
+        outbox.isNotEmpty() || outboxStore.isLoadDeferred || hasUnsavedChangesLocked()
+    }
+
+    private fun persistenceRetryBackoffMs(attempts: Int): Long {
+        val index = (attempts - 1).coerceIn(0, HANDSHAKE_RETRY_BACKOFF_MS.lastIndex)
+        return HANDSHAKE_RETRY_BACKOFF_MS[index]
+    }
+
+    private fun snapshotEntriesLocked(): List<PersistedOutboxEntry> {
+        val list = ArrayList<PersistedOutboxEntry>()
+        for ((conversationID, queue) in outbox) {
+            for (entry in queue) {
+                list.add(
+                    PersistedOutboxEntry(
+                        conversationID = conversationID,
+                        content = entry.content,
+                        nickname = entry.nickname,
+                        messageID = entry.messageID,
+                        enqueuedAtMs = entry.enqueuedAtMs,
+                        sendAttempts = entry.sendAttempts,
+                        lastAttemptAtMs = entry.lastAttemptAtMs
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    private fun notifyExpired(messageID: String) {
+        try {
+            AppStateStore.updatePrivateMessageStatus(
+                messageID,
+                DeliveryStatus.Failed(EXPIRED_FAILURE_REASON)
+            )
+        } catch (_: Exception) { }
+        try {
+            onMessageExpired?.invoke(messageID)
+        } catch (_: Exception) { }
+    }
+
+    private fun retryBackoffMs(sendAttempts: Int): Long {
+        if (sendAttempts <= 0) return 0L
+        val index = (sendAttempts - 1).coerceIn(0, OUTBOX_RETRY_BACKOFF_MS.lastIndex)
+        return OUTBOX_RETRY_BACKOFF_MS[index]
+    }
+
+    private fun isDueForSend(entry: QueuedMessage, nowMs: Long): Boolean {
+        if (entry.sendAttempts == 0) return true
+        if (entry.sendAttempts >= OUTBOX_MAX_SEND_ATTEMPTS) return false
+        return nowMs - entry.lastAttemptAtMs >= retryBackoffMs(entry.sendAttempts)
+    }
+
+    private fun isExpired(entry: QueuedMessage, nowMs: Long): Boolean {
+        if (nowMs - entry.enqueuedAtMs > OUTBOX_MESSAGE_TTL_MS) return true
+        if (entry.sendAttempts >= OUTBOX_MAX_SEND_ATTEMPTS &&
+            nowMs - entry.lastAttemptAtMs >= retryBackoffMs(entry.sendAttempts)
+        ) {
+            return true
+        }
+        return false
+    }
+
+    private fun matchingPeerScopes(peerID: String): Set<String> {
+        val scopes = linkedSetOf<String>()
+        val trimmed = peerID.trim()
+        if (trimmed.isNotEmpty()) scopes.add(trimmed.lowercase())
+        runCatching {
+            val canonical = ContactDirectory.canonicalConversationId(trimmed)
+            if (canonical.isNotEmpty()) scopes.add(canonical.lowercase())
+            ContactDirectory.aliasesForConversation(trimmed).forEach {
+                if (it.isNotBlank()) scopes.add(it.lowercase())
+            }
+            ContactDirectory.aliasesForConversation(canonical).forEach {
+                if (it.isNotBlank()) scopes.add(it.lowercase())
+            }
+        }
+        runCatching {
+            mesh.getPeerInfo(trimmed)?.noisePublicKey?.let { key ->
+                scopes.add(ContactIdentityResolver.noiseKeyHex(key).lowercase())
+                scopes.add(ContactIdentityResolver.contactConversationIdForNoiseKey(key).lowercase())
+            }
+        }
+        return scopes
+    }
+
+    private fun bucketMatchesPeer(bucketKey: String, peerScopes: Set<String>): Boolean {
+        if (bucketKey.trim().lowercase() in peerScopes) return true
+        val canonicalBucket = runCatching {
+            ContactDirectory.canonicalConversationId(bucketKey).trim().lowercase()
+        }.getOrNull()
+        return canonicalBucket != null && canonicalBucket in peerScopes
+    }
+
+    /**
+     * Initiate a Noise handshake for a conversation with queued messages, applying
+     * exponential backoff between attempts. [immediate] resets the backoff (peer just
+     * appeared or a new message was queued). Kicks are suppressed while a previous
+     * attempt is still inside its backoff window, so alias duplicates and frequent
+     * peer-list updates cannot spam handshakes.
+     */
+    @Synchronized
+    private fun kickHandshake(conversationID: String, meshTarget: String, immediate: Boolean) {
+        val now = clock()
+        val current = retryState[conversationID]
+        if (current != null && now < current.nextHandshakeAttemptAtMs) return
+        val attempts = if (immediate) 0 else (current?.handshakeAttempts ?: 0)
+        try { mesh.initiateNoiseHandshake(meshTarget) } catch (_: Exception) { }
+        val backoff = HANDSHAKE_RETRY_BACKOFF_MS[attempts.coerceAtMost(HANDSHAKE_RETRY_BACKOFF_MS.size - 1)]
+        retryState[conversationID] = ConversationRetry(
+            handshakeAttempts = attempts + 1,
+            nextHandshakeAttemptAtMs = now + backoff
+        )
+        Log.d(TAG, "Handshake attempt ${attempts + 1} for ${conversationID.take(16)}…, next retry in ${backoff}ms")
+    }
+
+    @Synchronized
+    private fun startOutboxScheduler() {
+        if (disableSchedulerForTesting) return
+        if (schedulerJob?.isActive == true) return
+        schedulerJob = schedulerScope.launch {
+            while (isActive) {
+                if (!hasSchedulerWork()) {
+                    // Suspend with zero CPU wakeups until a message or dirty save is queued.
+                    outboxWakeup.receive()
+                    continue
+                }
+                withTimeoutOrNull(OUTBOX_TICK_MS) { outboxWakeup.receive() }
+                if (!hasSchedulerWork()) continue
+                try { tickOutbox() } catch (e: Exception) {
+                    Log.w(TAG, "Outbox scheduler tick failed: ${e.message}")
+                }
+            }
+        }
+    }
+
+    /**
+     * Stop retrying while the mesh transports are down. Persistent network work must
+     * follow the MeshForegroundService lifecycle; getInstance restarts the scheduler
+     * and rebinds the mesh reference when the service comes back.
+     */
+    fun stopOutboxScheduler() {
+        schedulerJob?.cancel()
+        schedulerJob = null
+    }
+
+    internal val isSchedulerRunning: Boolean get() = schedulerJob?.isActive == true
+
+    /**
+     * One scheduler pass over the outbox: reconcile deferred load if needed, expire old or
+     * exhausted entries, flush what is due, and re-initiate handshakes (with backoff) for
+     * peers that are connected but have no established session yet.
+     */
+    @Synchronized
+    internal fun tickOutbox(nowMs: Long = clock()) {
+        if (outboxStore.isLoadDeferred) {
+            if (nowMs >= nextPersistenceRetryAtMs) {
+                nextPersistenceRetryAtMs = nowMs + persistenceRetryBackoffMs(persistenceFailureAttempts + 1)
+                persistenceOps.trySend(PersistenceOp.ReconcileDeferred(persistenceGeneration, nowMs))
+            }
+        } else if (hasUnsavedChangesLocked() && nowMs >= nextPersistenceRetryAtMs) {
+            nextPersistenceRetryAtMs = nowMs + persistenceRetryBackoffMs(persistenceFailureAttempts + 1)
+            persistenceOps.trySend(PersistenceOp.Save(persistenceGeneration))
+        }
+
+        var anyExpired = false
+        outbox.keys.toList().forEach { conversationID ->
+            if (expireOldEntries(conversationID, nowMs)) {
+                anyExpired = true
+            }
+            val queued = outbox[conversationID] ?: return@forEach
+            if (queued.isEmpty()) return@forEach
+            if (queued.none { isDueForSend(it, nowMs) }) return@forEach
+
+            val resolution = ContactDirectory.resolve(conversationID)
+            val meshTarget = resolution.meshPeerID
+                ?: conversationID.takeIf { ContactIdentityResolver.isMeshPeerId(it) }
+
+            if (meshTarget != null && isReady(mesh, meshTarget)) {
+                flushOutboxForLocked(conversationID, nowMs)
+                return@forEach
+            }
+            if (canSendViaNostr(resolution.noiseKeyHex ?: conversationID)) {
+                flushOutboxForLocked(conversationID, nowMs)
+                return@forEach
+            }
+            // Peer visible but no session: retry the handshake with backoff.
+            if (meshTarget != null && isConnected(mesh, meshTarget)) {
+                kickHandshake(conversationID, meshTarget, immediate = false)
+            }
+        }
+        if (anyExpired) {
+            persistOutboxLocked()
+        }
+    }
+
+    private fun expireOldEntries(conversationID: String, nowMs: Long): Boolean {
+        val queued = outbox[conversationID] ?: return false
+        var expiredAny = false
+        val iterator = queued.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (isExpired(entry, nowMs)) {
+                Log.w(TAG, "Expiring queued PM for ${conversationID.take(16)}… msg_id=${entry.messageID.take(8)}…")
+                iterator.remove()
+                notifyExpired(entry.messageID)
+                expiredAny = true
+            }
+        }
+        if (queued.isEmpty()) {
+            outbox.remove(conversationID, queued)
+            retryState.remove(conversationID)
+        }
+        return expiredAny
+    }
+
+    private fun resolveAccountDmPubkey(conversationID: String, rawPeerID: String): String? =
+        AccountNostrConversations.pubkeyHex(rawPeerID, conversationID)
+
+    private fun isStandardNip17PlaintextPeer(peerID: String, conversationID: String): Boolean =
+        AccountNostrConversations.isStandardNip17Plaintext(peerID, conversationID)
+
+    private fun canSendViaNostr(peerID: String): Boolean {
+        return try {
+            val resolution = ContactDirectory.resolve(peerID)
+            if (resolution.isMutualFavorite && resolution.nostrPubkey != null) return true
+            val target = resolution.noiseKeyHex ?: peerID
+            if (ContactIdentityResolver.isNoiseKeyHex(target)) {
+                val noiseKey = ContactIdentityResolver.bytesFromHex(target) ?: return false
+                val fav = com.bitchat.android.favorites.FavoritesPersistenceService.shared.getFavoriteStatus(noiseKey)
+                fav?.isMutual == true && fav.peerNostrPublicKey != null
+            } else if (ContactIdentityResolver.isMeshPeerId(target)) {
+                val fav = com.bitchat.android.favorites.FavoritesPersistenceService.shared.getFavoriteStatus(target)
+                fav?.isMutual == true && fav.peerNostrPublicKey != null
+            } else {
+                false
+            }
+        } catch (_: Exception) { false }
+    }
+
+    private fun isConnected(service: MeshService, peerID: String): Boolean {
+        return try {
+            service.getPeerInfo(peerID)?.isConnected == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun isReady(service: MeshService, peerID: String): Boolean {
+        return try {
+            service.getPeerInfo(peerID)?.isConnected == true &&
+                service.hasEstablishedSession(peerID)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    // Called when mesh peer list changes; attempt to flush any matching outbox entries
+    fun onPeersUpdated(peers: List<String>) {
+        peers.forEach { pid ->
+            kickHandshakeIfPending(pid)
+            flushOutboxFor(pid)
+            val noiseHex = try {
+                mesh.getPeerInfo(pid)?.noisePublicKey?.let { ContactIdentityResolver.noiseKeyHex(it) }
+            } catch (_: Exception) { null }
+            noiseHex?.let {
+                kickHandshakeIfPending(it)
+                flushOutboxFor(it)
+            }
+        }
+    }
+
+    // Called when a Noise session becomes established; flush both the mesh peerID and its noiseHex alias
+    fun onSessionEstablished(peerID: String) {
+        resetRetry(peerID)
+        flushOutboxFor(peerID)
+        val noiseHex = try {
+            mesh.getPeerInfo(peerID)?.noisePublicKey?.let { ContactIdentityResolver.noiseKeyHex(it) }
+        } catch (_: Exception) { null }
+        noiseHex?.let {
+            resetRetry(it)
+            flushOutboxFor(it)
+        }
+    }
+
+    /** Reset handshake backoff for a conversation whose session just came up. */
+    private fun resetRetry(peerID: String) {
+        retryState.remove(ContactDirectory.canonicalConversationId(peerID))
+        retryState.remove(peerID)
+    }
+
+    /**
+     * A peer (re)appeared: if we still owe them due queued messages and there is no working
+     * session yet, restart the handshake immediately instead of waiting for the backoff.
+     */
+    @Synchronized
+    private fun kickHandshakeIfPending(peerID: String) {
+        val now = clock()
+        val scopes = matchingPeerScopes(peerID)
+        val matchingBuckets = outbox.keys.toList().filter { bucketMatchesPeer(it, scopes) }
+        if (matchingBuckets.isEmpty()) return
+        val hasDue = matchingBuckets.any { key ->
+            outbox[key]?.any { isDueForSend(it, now) } == true
+        }
+        if (!hasDue) return
+        val conversationID = matchingBuckets.first()
+        val resolution = ContactDirectory.resolve(conversationID)
+        val meshTarget = resolution.meshPeerID
+            ?: peerID.takeIf { ContactIdentityResolver.isMeshPeerId(it) }
+            ?: return
+        if (isReady(mesh, meshTarget)) return
+        if (!isConnected(mesh, meshTarget)) return
+        Log.d(TAG, "Peer ${meshTarget.take(8)}… reappeared with pending PM(s); re-initiating handshake")
+        kickHandshake(conversationID, meshTarget, immediate = true)
+    }
+}
